@@ -16,3 +16,17 @@ Set these in `.env.local` at build time, then rebuild. Large uploads need enough
 - State-changing API calls require a matching Origin header.
 - Archive sizes are checked on decompressed bytes, not only the header values.
 - `@zakisheriff/liquid-glass` is pinned to 0.3.13 instead of `latest`.
+
+## Large uploads: command-line tool (recommended)
+The web uploader sends one GitHub API request per file, which GitHub rate-limits to roughly 500 files per hour. For projects with thousands of files, use the CLI instead. It builds the commit locally and sends it in a single `git push`.
+
+```
+npm install
+GITHUB_TOKEN=ghp_xxx node tools/zip2git.mjs big.zip https://github.com/you/repo.git --branch main --message "Upload"
+```
+
+- Needs Node 18+ and git 2.31+.
+- Create the GitHub repo first (empty is fine). Use a token with `repo` scope.
+- Existing files not in the zip are kept, same as the web uploader.
+- Never force-pushes. If the branch changed meanwhile, the push is refused and nothing is overwritten.
+- Files over 100 MB are skipped and reported.
