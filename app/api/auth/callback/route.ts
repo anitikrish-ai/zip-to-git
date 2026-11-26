@@ -10,7 +10,7 @@ export async function GET(req: Request) {
   const fail = (e: string) => NextResponse.redirect(`${base}/?error=${e}`);
   const code = url.searchParams.get('code');
   const state = url.searchParams.get('state');
-  const saved = cookies().get(STATE)?.value;
+  const saved = (await cookies()).get(STATE)?.value;
   if (!code || !state || !saved) return fail('state');
   const a = Buffer.from(state), b = Buffer.from(saved);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return fail('state');

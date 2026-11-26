@@ -22,13 +22,13 @@ const RULES: Record<string, RegExp[]> = {
   PATCH: [new RegExp(`^repos/${S}/${S}/git/refs/heads/${REF}$`)],
 };
 
-async function handle(req: Request, { params }: { params: { path: string[] } }) {
-  const path = params.path.join('/');
+async function handle(req: Request, { params }: { params: Promise<{ path: string[] }> }) {
+  const path = (await params).path.join('/');
   const allowed = (RULES[req.method] || []).some((r) => r.test(path)) && !path.includes('..');
   if (!allowed) return NextResponse.json({ message: 'Not allowed' }, { status: 403 });
   if (req.method !== 'GET' && !sameOrigin(req)) return NextResponse.json({ message: 'Bad origin' }, { status: 403 });
   let token: string | null = null;
-  try { token = getToken(); } catch { return NextResponse.json({ message: 'Server is not configured' }, { status: 500 }); }
+  try { token = await getToken(); } catch { return NextResponse.json({ message: 'Server is not configured' }, { status: 500 }); }
   if (!token) return NextResponse.json({ message: 'Not signed in' }, { status: 401 });
 
   const q = new URL(req.url).search;

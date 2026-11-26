@@ -29,13 +29,14 @@ export function unseal(s: string): string | null {
     return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8');
   } catch { return null; }
 }
-export function getToken(): string | null {
-  const c = cookies().get(COOKIE)?.value;
+export async function getToken(): Promise<string | null> {
+  const c = (await cookies()).get(COOKIE)?.value;
   return c ? unseal(c) : null;
 }
+/** State-changing requests must come from this app's own origin. A missing Origin header is rejected. */
 export function sameOrigin(req: Request): boolean {
   const o = req.headers.get('origin');
-  if (!o) return true;
+  if (!o) return false;
   const base = process.env.APP_URL || new URL(req.url).origin;
   return o === base || o === new URL(req.url).origin;
 }

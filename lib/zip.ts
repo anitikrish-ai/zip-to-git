@@ -1,9 +1,19 @@
 // Zip handling. The parser (and fflate) live in a lazily loaded chunk.
+const MB = 1024 * 1024;
+/** Human-readable limit, e.g. 1024 MB -> "1 GB". */
+export const limitLabel = (bytes: number) => (bytes >= 1024 * MB ? `${+(bytes / (1024 * MB)).toFixed(1)} GB` : `${Math.round(bytes / MB)} MB`);
+// Override with NEXT_PUBLIC_* env vars at build time (values in MB).
+const mb = (v: string | undefined, def: number) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n * MB : def * MB;
+};
 export const LIMITS = {
-  maxZip: 100 * 1024 * 1024,   // compressed upload
-  maxTotal: 150 * 1024 * 1024, // total extracted
-  maxFiles: 3000,
-  maxFile: 3 * 1024 * 1024,    // per file (server proxy body limit ~4.5MB incl. base64)
+  maxZip: mb(process.env.NEXT_PUBLIC_MAX_ZIP_MB, 1024),   // compressed upload: 1 GB
+  maxTotal: mb(process.env.NEXT_PUBLIC_MAX_TOTAL_MB, 1024), // total extracted: 1 GB
+  maxFiles: 20000,
+  // GitHub rejects single blobs over 100 MB. Some hosts (e.g. Vercel) cap request bodies at
+  // ~4.5 MB, so lower NEXT_PUBLIC_MAX_FILE_MB if your host has a smaller body limit.
+  maxFile: mb(process.env.NEXT_PUBLIC_MAX_FILE_MB, 100),
 };
 export type Entry = { path: string; data: Uint8Array };
 export type Skipped = { path: string; reason: string };

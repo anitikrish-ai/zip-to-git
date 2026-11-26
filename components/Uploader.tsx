@@ -5,7 +5,7 @@ import { SettingsSheet, Wallpaper, useAppearance } from './Settings';
 import { CheckIcon, ChevronIcon, CommitIcon, FolderIcon, GearIcon, GitHubIcon, ShieldIcon, UploadIcon } from './icons';
 import { GhError, createPR, createRepo, commitFiles, getBlob, gh, makePlan, onGhRate, onGhWait, undoCommit, type Plan } from '@/lib/github';
 import { compact, lineDiff, type DiffLine } from '@/lib/diff';
-import { LIMITS, cleanPath, commonRoot, readZip, prefetchZip, type Entry, type Skipped } from '@/lib/zip';
+import { LIMITS, cleanPath, commonRoot, limitLabel, readZip, prefetchZip, type Entry, type Skipped } from '@/lib/zip';
 import { groupOf, groups, scan, topLangs, type Finding } from '@/lib/scan';
 
 type Hist = { at: number; repo: string; branch: string; count: number; message: string; repoUrl: string; commitUrl: string; prUrl?: string; owner?: string; name?: string; commitSha?: string; parent?: string; undone?: boolean };
@@ -165,14 +165,14 @@ export default function Uploader() {
         for (const f of items) {
           const p = cleanPath((f as any).webkitRelativePath || f.name);
           if (!p) { sk.push({ path: f.name, reason: 'Unsafe or .git path' }); continue; }
-          if (f.size > LIMITS.maxFile) { sk.push({ path: p, reason: 'Larger than 3 MB' }); continue; }
+          if (f.size > LIMITS.maxFile) { sk.push({ path: p, reason: `Larger than ${limitLabel(LIMITS.maxFile)}` }); continue; }
           if (map.size >= LIMITS.maxFiles || (total += f.size) > LIMITS.maxTotal) throw new Error('Folder is too large.');
           map.set(p, { path: p, data: new Uint8Array(await f.arrayBuffer()) });
         }
       } else {
         for (const f of items) {
           if (!/\.zip$/i.test(f.name)) throw new Error('Please choose .zip files only.');
-          if (f.size > LIMITS.maxZip) throw new Error(`${f.name} is larger than ${mb(LIMITS.maxZip)}.`);
+          if (f.size > LIMITS.maxZip) throw new Error(`${f.name} is larger than ${limitLabel(LIMITS.maxZip)}.`);
           const r = await readZip(new Uint8Array(await f.arrayBuffer()));
           r.entries.forEach((e) => map.set(e.path, e)); sk.push(...r.skipped);
         }
@@ -365,7 +365,7 @@ export default function Uploader() {
                 onDrop={(e) => { e.preventDefault(); setOver(false); onFiles(e.dataTransfer.files); }}>
                 <UploadIcon size={30} />
                 <strong>{busy || (raw.length ? zipName : 'Choose or drop a .zip')}</strong>
-                <p>{raw.length ? 'Tap to pick a different zip' : `Up to ${mb(LIMITS.maxZip)}, files up to 3 MB each`}</p>
+                <p>{raw.length ? 'Tap to pick a different zip' : `Up to ${limitLabel(LIMITS.maxZip)}, files up to ${limitLabel(LIMITS.maxFile)} each`}</p>
               </div>
               <GlassButton variant="clear" onClick={() => dirRef.current?.click()} disabled={!!busy}><span className="btn"><FolderIcon /> Choose a folder instead</span></GlassButton>
               {error && tab === 0 && <div className="err" role="alert">{error}</div>}

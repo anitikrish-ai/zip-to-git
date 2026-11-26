@@ -31,7 +31,14 @@ export async function gh<T = any>(path: string, init: RequestInit = {}, tries = 
   }
 }
 
-export async function gitSha(d: Uint8Array): Promise<string> {
+// Each file is hashed once per session: the plan and the commit both need the same value.
+const shaMemo = new WeakMap<Uint8Array, Promise<string>>();
+export function gitSha(d: Uint8Array): Promise<string> {
+  let p = shaMemo.get(d);
+  if (!p) { p = computeSha(d); shaMemo.set(d, p); }
+  return p;
+}
+async function computeSha(d: Uint8Array): Promise<string> {
   const h = new TextEncoder().encode(`blob ${d.length}\0`);
   const b = new Uint8Array(h.length + d.length);
   b.set(h); b.set(d, h.length);
