@@ -6,7 +6,7 @@ zip-to-git
 - Total extracted: 1 GB (`NEXT_PUBLIC_MAX_TOTAL_MB`, default 1024)
 - Single file: 100 MB, GitHub's per-blob limit (`NEXT_PUBLIC_MAX_FILE_MB`, default 100).
   If your host caps request bodies lower (Vercel is about 4.5 MB), set this to match.
-- Files per upload: 20,000
+- Files per upload: 100,000 (the web uploader is still rate-limited by GitHub; use the CLI above for very large file counts)
 
 Set these in `.env.local` at build time, then rebuild. Large uploads need enough browser memory: the zip and its contents are held in the tab, so 1 GB needs a desktop browser with roughly 4 GB or more free RAM.
 

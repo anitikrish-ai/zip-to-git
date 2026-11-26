@@ -10,7 +10,7 @@ const mb = (v: string | undefined, def: number) => {
 export const LIMITS = {
   maxZip: mb(process.env.NEXT_PUBLIC_MAX_ZIP_MB, 1024),   // compressed upload: 1 GB
   maxTotal: mb(process.env.NEXT_PUBLIC_MAX_TOTAL_MB, 1024), // total extracted: 1 GB
-  maxFiles: 20000,
+  maxFiles: 100000,
   // GitHub rejects single blobs over 100 MB. Some hosts (e.g. Vercel) cap request bodies at
   // ~4.5 MB, so lower NEXT_PUBLIC_MAX_FILE_MB if your host has a smaller body limit.
   maxFile: mb(process.env.NEXT_PUBLIC_MAX_FILE_MB, 100),
