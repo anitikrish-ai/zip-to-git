@@ -104,6 +104,19 @@ export async function undoCommit(owner: string, repo: string, branch: string, co
 
 const blobCache = new Map<string, string>(); // `${owner}/${repo}:${gitSha}` -> blob sha on GitHub
 
+/** Text files up to this size are sent inline in tree requests (no blob request per file). */
+const INLINE_MAX = 4 * 1024 * 1024;
+/** Each tree request carries at most this many bytes / entries. */
+const CHUNK_BYTES = 8 * 1024 * 1024;
+const CHUNK_ENTRIES = 1000;
+const dec = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/** Returns the file as text if it can be sent inline without changing its bytes, else null. */
+function inlineText(d: Uint8Array): string | null {
+  if (d.length > INLINE_MAX || d.subarray(0, 8000).includes(0)) return null;
+  try { return dec.decode(d); } catch { return null; }
+}
+
 export async function commitFiles(o: {
   owner: string; repo: string; branch: string; baseBranch: string; files: Entry[]; message: string;
   onProgress: (done: number, total: number, label: string) => void; shouldCancel?: () => boolean;
@@ -117,23 +130,60 @@ export async function commitFiles(o: {
   }
   const base = (await gh<any>(`${R}/git/commits/${parent}`)).tree.sha;
 
-  const entries: { path: string; mode: string; type: string; sha: string }[] = [];
-  let done = 0, i = 0;
+  const cancelled = () => { if (o.shouldCancel?.()) throw new GhError('Upload cancelled. Nothing was committed.', 0); };
+  const total = o.files.length;
+  let done = 0;
+
+  // Split: text files go inline in tree requests; binary or very large files need a blob each.
+  const inline: { entry: any; size: number; label: string }[] = [];
+  const blobFiles: Entry[] = [];
+  for (const f of o.files) {
+    const text = inlineText(f.data);
+    if (text === null) blobFiles.push(f);
+    else inline.push({ entry: { path: f.path, mode: '100644', type: 'blob', content: text }, size: f.data.length, label: f.path });
+  }
+
+  // 1) Blobs for binary / large files (a few parallel requests).
+  const blobEntries: any[] = [];
+  const blobCacheSha = async (f: Entry) => {
+    const key = `${o.owner}/${o.repo}:${await gitSha(f.data)}`;
+    let sha = blobCache.get(key);
+    if (!sha) { sha = (await gh<any>(`${R}/git/blobs`, { method: 'POST', body: JSON.stringify({ content: b64(f.data), encoding: 'base64' }) })).sha as string; blobCache.set(key, sha); }
+    return sha;
+  };
+  let i = 0;
   await Promise.all(Array.from({ length: 4 }, async () => {
-    while (i < o.files.length) {
-      if (o.shouldCancel?.()) throw new GhError('Upload cancelled. Nothing was committed.', 0);
-      const f = o.files[i++];
-      const key = `${o.owner}/${o.repo}:${await gitSha(f.data)}`;
-      let sha = blobCache.get(key);
-      if (!sha) { sha = (await gh<any>(`${R}/git/blobs`, { method: 'POST', body: JSON.stringify({ content: b64(f.data), encoding: 'base64' }) })).sha as string; blobCache.set(key, sha); }
-      entries.push({ path: f.path, mode: '100644', type: 'blob', sha });
-      o.onProgress(++done, o.files.length, f.path);
+    while (i < blobFiles.length) {
+      cancelled();
+      const f = blobFiles[i++];
+      blobEntries.push({ path: f.path, mode: '100644', type: 'blob', sha: await blobCacheSha(f) });
+      o.onProgress(++done, total, f.path);
     }
   }));
+
+  // 2) Tree requests, each building on the previous one (base_tree chaining). Usually ~1 request per 1000 files.
+  let tree = base;
+  let batch: any[] = [];
+  let bytes = 0;
+  const flush = async () => {
+    if (!batch.length) return;
+    cancelled();
+    o.onProgress(done, total, 'Uploading file tree…');
+    tree = (await gh<any>(`${R}/git/trees`, { method: 'POST', body: JSON.stringify({ base_tree: tree, tree: batch }) })).sha as string;
+    batch = []; bytes = 0;
+  };
+  for (const e of blobEntries) { batch.push(e); if (batch.length >= CHUNK_ENTRIES) await flush(); }
+  await flush();
+  for (const f of inline) {
+    cancelled();
+    batch.push(f.entry); bytes += f.size; done++;
+    if (batch.length >= CHUNK_ENTRIES || bytes >= CHUNK_BYTES) await flush();
+    if (done % 500 === 0) o.onProgress(done, total, f.label);
+  }
+  await flush();
   if (o.shouldCancel?.()) throw new GhError('Upload cancelled. Nothing was committed.', 0);
-  o.onProgress(done, o.files.length, 'Creating commit…');
-  const tree = await gh<any>(`${R}/git/trees`, { method: 'POST', body: JSON.stringify({ base_tree: base, tree: entries }) });
-  const c = await gh<any>(`${R}/git/commits`, { method: 'POST', body: JSON.stringify({ message: o.message, tree: tree.sha, parents: [parent] }) });
+  o.onProgress(total, total, 'Creating commit…');
+  const c = await gh<any>(`${R}/git/commits`, { method: 'POST', body: JSON.stringify({ message: o.message, tree, parents: [parent] }) });
   try {
     if (create) await gh(`${R}/git/refs`, { method: 'POST', body: JSON.stringify({ ref: `refs/heads/${o.branch}`, sha: c.sha }) });
     else await gh(`${R}/git/refs/heads/${o.branch}`, { method: 'PATCH', body: JSON.stringify({ sha: c.sha, force: false }) });

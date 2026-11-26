@@ -30,3 +30,6 @@ GITHUB_TOKEN=ghp_xxx node tools/zip2git.mjs big.zip https://github.com/you/repo.
 - Existing files not in the zip are kept, same as the web uploader.
 - Never force-pushes. If the branch changed meanwhile, the push is refused and nothing is overwritten.
 - Files over 100 MB are skipped and reported.
+
+## Web uploader speed
+Text files are sent inline in tree requests, about 1000 files per request, instead of one request per file. Binary files and files over 4 MB still need one request each, because GitHub's inline content only takes text. For an upload with 45,000 text files and about 800 binary files, expect roughly an hour, mostly waiting on GitHub's hourly limit of 500 content-creating requests. Blobs already uploaded are reused if you retry in the same browser session.
