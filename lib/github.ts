@@ -9,25 +9,44 @@ let waitCb: ((m: string) => void) | null = null, rateCb: ((n: number) => void) |
 export const onGhWait = (f: ((m: string) => void) | null) => { waitCb = f; };
 export const onGhRate = (f: ((n: number) => void) | null) => { rateCb = f; };
 
-export async function gh<T = any>(path: string, init: RequestInit = {}, tries = 3): Promise<T> {
+export async function gh<T = any>(path: string, init: RequestInit = {}, tries = 3, timeout?: number): Promise<T> {
+  const method = (init.method || 'GET').toUpperCase();
+  const ms = timeout ?? (method === 'GET' ? 30000 : 120000);
+  const safeToRepeat = method === 'GET' || /\/git\/(blobs|trees)$/.test(path); // never replay commits or refs blindly
   for (let a = 0; ; a++) {
-    const r = await fetch('/api/gh/' + path, { ...init, headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin' });
-    const left = r.headers.get('x-ratelimit-remaining'); if (left !== null && left !== '' && rateCb) rateCb(Number(left));
-    if (r.ok) return (await r.json()) as T;
-    const limited = r.status === 429 || (r.status === 403 && (r.headers.get('retry-after') || r.headers.get('x-ratelimit-remaining') === '0'));
-    if (limited && a < tries) {
-      let w = Number(r.headers.get('retry-after')) * 1000;
-      if (!w) { const reset = Number(r.headers.get('x-ratelimit-reset')) * 1000; w = reset ? reset - Date.now() + 1000 : 30000; }
-      if (w > 90000) throw new GhError(`GitHub rate limit reached. Try again in about ${Math.ceil(w / 60000)} min.`, r.status);
-      waitCb?.(`GitHub rate limit: retrying in ${Math.ceil(Math.max(w, 1000) / 1000)} s…`);
-      await sleep(Math.max(w, 1000));
-      waitCb?.('');
-      continue;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), ms);
+    let r: Response;
+    try {
+      r = await fetch('/api/gh/' + path, { ...init, headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin', signal: ctl.signal });
+    } catch {
+      clearTimeout(timer);
+      if (safeToRepeat && a < tries) { await sleep(800 * 2 ** a); continue; }
+      throw new GhError(ctl.signal.aborted ? 'GitHub took too long to answer. Check your connection and try again.' : 'Network error. Check your connection and try again.', 0);
     }
-    if (r.status >= 500 && a < tries) { await sleep(1000 * 2 ** a); continue; }
-    let m = r.statusText;
-    try { m = (await r.json()).message || m; } catch {}
-    throw new GhError(m, r.status);
+    try {
+      const left = r.headers.get('x-ratelimit-remaining'); if (left !== null && left !== '' && rateCb) rateCb(Number(left));
+      if (r.ok) return (await r.json()) as T;
+      const limited = r.status === 429 || (r.status === 403 && (r.headers.get('retry-after') || r.headers.get('x-ratelimit-remaining') === '0'));
+      if (limited && a < tries) {
+        let w = Number(r.headers.get('retry-after')) * 1000;
+        if (!w) { const reset = Number(r.headers.get('x-ratelimit-reset')) * 1000; w = reset ? reset - Date.now() + 1000 : 30000; }
+        if (w > 90000) throw new GhError(`GitHub rate limit reached. Try again in about ${Math.ceil(w / 60000)} min.`, r.status);
+        clearTimeout(timer);
+        waitCb?.(`GitHub rate limit: retrying in ${Math.ceil(Math.max(w, 1000) / 1000)} s…`);
+        await sleep(Math.max(w, 1000));
+        waitCb?.('');
+        continue;
+      }
+      if (r.status >= 500 && a < tries && (safeToRepeat || r.status === 503)) { clearTimeout(timer); await sleep(1000 * 2 ** a); continue; }
+      let m = r.statusText;
+      try { m = (await r.json()).message || m; } catch {}
+      throw new GhError(m, r.status);
+    } catch (e) {
+      if (e instanceof GhError) throw e;
+      if (ctl.signal.aborted) throw new GhError('GitHub took too long to answer. Check your connection and try again.', 0);
+      throw e;
+    } finally { clearTimeout(timer); }
   }
 }
 
@@ -143,44 +162,58 @@ export async function commitFiles(o: {
     else inline.push({ entry: { path: f.path, mode: '100644', type: 'blob', content: text }, size: f.data.length, label: f.path });
   }
 
-  // 1) Blobs for binary / large files (a few parallel requests).
-  const blobEntries: any[] = [];
+  const addTree = async (baseTree: string, entries: any[]) => {
+    cancelled();
+    return (await gh<any>(`${R}/git/trees`, { method: 'POST', body: JSON.stringify({ base_tree: baseTree, tree: entries }) })).sha as string;
+  };
   const blobCacheSha = async (f: Entry) => {
     const key = `${o.owner}/${o.repo}:${await gitSha(f.data)}`;
     let sha = blobCache.get(key);
     if (!sha) { sha = (await gh<any>(`${R}/git/blobs`, { method: 'POST', body: JSON.stringify({ content: b64(f.data), encoding: 'base64' }) })).sha as string; blobCache.set(key, sha); }
     return sha;
   };
-  let i = 0;
-  await Promise.all(Array.from({ length: 4 }, async () => {
-    while (i < blobFiles.length) {
-      cancelled();
-      const f = blobFiles[i++];
-      blobEntries.push({ path: f.path, mode: '100644', type: 'blob', sha: await blobCacheSha(f) });
-      o.onProgress(++done, total, f.path);
-    }
-  }));
 
-  // 2) Tree requests, each building on the previous one (base_tree chaining). Usually ~1 request per 1000 files.
-  let tree = base;
-  let batch: any[] = [];
-  let bytes = 0;
-  const flush = async () => {
-    if (!batch.length) return;
-    cancelled();
-    o.onProgress(done, total, 'Uploading file tree…');
-    tree = (await gh<any>(`${R}/git/trees`, { method: 'POST', body: JSON.stringify({ base_tree: tree, tree: batch }) })).sha as string;
-    batch = []; bytes = 0;
+  // 1) Binary / large files: one blob each, several in parallel.
+  const blobTask = async () => {
+    const out: any[] = [];
+    let i = 0;
+    await Promise.all(Array.from({ length: Math.min(6, blobFiles.length) }, async () => {
+      while (i < blobFiles.length) {
+        cancelled();
+        const f = blobFiles[i++];
+        out.push({ path: f.path, mode: '100644', type: 'blob', sha: await blobCacheSha(f) });
+        o.onProgress(++done, total, f.path);
+      }
+    }));
+    return out;
   };
-  for (const e of blobEntries) { batch.push(e); if (batch.length >= CHUNK_ENTRIES) await flush(); }
-  await flush();
-  for (const f of inline) {
-    cancelled();
-    batch.push(f.entry); bytes += f.size; done++;
-    if (batch.length >= CHUNK_ENTRIES || bytes >= CHUNK_BYTES) await flush();
-    if (done % 500 === 0) o.onProgress(done, total, f.label);
+
+  // 2) Text files: inline in tree requests (about 1000 per request), chained with base_tree. Runs at the same time as the blobs above.
+  const inlineTask = async () => {
+    let t = base, batch: any[] = [], bytes = 0;
+    const flush = async () => {
+      if (!batch.length) return;
+      const b = batch; batch = []; bytes = 0;
+      t = await addTree(t, b);
+    };
+    for (const f of inline) {
+      cancelled();
+      batch.push(f.entry); bytes += f.size; done++;
+      if (batch.length >= CHUNK_ENTRIES || bytes >= CHUNK_BYTES) { o.onProgress(done, total, f.label); await flush(); }
+      else if (done % 500 === 0) o.onProgress(done, total, f.label);
+    }
+    await flush();
+    return t;
+  };
+
+  const [blobEntries, inlineTree] = await Promise.all([blobTask(), inlineTask()]);
+
+  // 3) Put the blobs on top of the inline tree.
+  let tree = inlineTree;
+  for (let k = 0; k < blobEntries.length; k += CHUNK_ENTRIES) {
+    o.onProgress(done, total, 'Uploading file tree…');
+    tree = await addTree(tree, blobEntries.slice(k, k + CHUNK_ENTRIES));
   }
-  await flush();
   if (o.shouldCancel?.()) throw new GhError('Upload cancelled. Nothing was committed.', 0);
   o.onProgress(total, total, 'Creating commit…');
   const c = await gh<any>(`${R}/git/commits`, { method: 'POST', body: JSON.stringify({ message: o.message, tree, parents: [parent] }) });

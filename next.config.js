@@ -2,6 +2,8 @@
 const cache = [{ key: 'Cache-Control', value: 'public, max-age=86400, stale-while-revalidate=604800' }];
 module.exports = {
   reactStrictMode: true,
+  compress: true,
+  experimental: { optimizePackageImports: ['@zakisheriff/liquid-glass'] },
   poweredByHeader: false,
   async headers() {
     return [
@@ -19,6 +21,8 @@ module.exports = {
           "img-src 'self' data: https://avatars.githubusercontent.com",
           "font-src 'self' data:",
           "connect-src 'self'",
+          "worker-src 'self' blob:",                    // fflate unpacks zips in blob: workers
+          "child-src 'self' blob:",                     // same, for older Safari
           "object-src 'none'",
           "base-uri 'self'",
           "form-action 'self' https://github.com",

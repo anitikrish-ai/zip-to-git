@@ -8,6 +8,7 @@ export const viewport: Viewport = { width: 'device-width', initialScale: 1, view
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
+      <head><link rel="preconnect" href="https://avatars.githubusercontent.com" /></head>
       <body>{children}</body>
     </html>
   );

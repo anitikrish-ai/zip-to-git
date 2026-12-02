@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getToken, sameOrigin } from '@/lib/session';
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 // The token never leaves the server. Only these GitHub endpoints are reachable.
 const S = '[A-Za-z0-9_.-]+';
@@ -33,7 +34,11 @@ async function handle(req: Request, { params }: { params: Promise<{ path: string
 
   const q = new URL(req.url).search;
   const body = req.method === 'GET' ? undefined : await req.text();
-  const r = await fetch(`https://api.github.com/${path}${q}`, {
+  let r: Response;
+  try {
+    r = await fetch(`https://api.github.com/${path}${q}`, {
+    cache: 'no-store',
+    signal: AbortSignal.timeout(55000), // never leave the browser waiting on a hung upstream request
     method: req.method,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -44,7 +49,11 @@ async function handle(req: Request, { params }: { params: Promise<{ path: string
     },
     body,
   });
-  const out = new NextResponse(await r.text(), { status: r.status, headers: { 'Content-Type': 'application/json' } });
+  } catch (e: any) {
+    const timedOut = e?.name === 'TimeoutError' || e?.name === 'AbortError';
+    return NextResponse.json({ message: timedOut ? 'GitHub did not answer in time.' : 'Could not reach GitHub.' }, { status: timedOut ? 504 : 502 });
+  }
+  const out = new NextResponse(await r.text(), { status: r.status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' } });
   for (const h of ['retry-after', 'x-ratelimit-remaining', 'x-ratelimit-reset'])
     { const v = r.headers.get(h); if (v) out.headers.set(h, v); }
   return out;

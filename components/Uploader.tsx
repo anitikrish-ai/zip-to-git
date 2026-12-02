@@ -15,6 +15,7 @@ const GI = ['', 'Node', 'Python', 'Java', 'Go', 'Rust', 'Ruby', 'Swift', 'Dart',
 const LIC = ['', 'mit', 'apache-2.0', 'gpl-3.0', 'bsd-3-clause', 'unlicense'];
 const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const BRANCH_RE = /^(?!\/|.*(\.\.|\/\/|@\{|\\))[A-Za-z0-9._\/-]{0,199}[A-Za-z0-9_-]$/; // no lookbehind: it breaks Safari < 16.4
+const collator = new Intl.Collator();
 const mb = (n: number) => (n / 1048576).toFixed(1) + ' MB';
 
 
@@ -64,7 +65,7 @@ export default function Uploader() {
   const goTab = useCallback((n: number) => {
     dir.current = n >= tabRef.current ? 1 : -1; tabRef.current = n;
     startT(() => setTab(n));
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
     haptic();
   }, []);
   const openSettings = useCallback(() => setSettings(true), []);
@@ -126,10 +127,30 @@ export default function Uploader() {
     const q = new URLSearchParams(location.search).get('error');
     if (q) setAuthErr('Sign-in failed. Please try again.');
     try { const c = sessionStorage.getItem('zg_repos'); if (c) setRepos(JSON.parse(c)); } catch {}
-    gh<Repo[]>('user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member', {}, 0)
-      .then((r) => { setRepos(r); try { sessionStorage.setItem('zg_repos', JSON.stringify(r.map((x) => ({ name: x.name, full_name: x.full_name, owner: { login: x.owner.login }, default_branch: x.default_branch, private: x.private })))); } catch {} })
-      .catch((e) => { if (!(e instanceof GhError && e.status === 401)) setError(e.message); });
-    gh<{ login: string; avatar_url: string }>('user', {}, 0).then((u) => { setUser(u.login); setAvatar(u.avatar_url + (u.avatar_url.includes('?') ? '&' : '?') + 's=90'); (window.requestIdleCallback || setTimeout)(prefetchZip); }).catch(() => { try { sessionStorage.removeItem('zg_repos'); } catch {} setRepos([]); }).finally(() => setChecking(false));
+    // Show the app instantly from the last known user, then confirm with GitHub in the background.
+    let cached = false;
+    try {
+      const u = JSON.parse(sessionStorage.getItem('zg_user') || 'null');
+      if (u?.login) { setUser(u.login); setAvatar(u.avatar || ''); setChecking(false); cached = true; }
+    } catch {}
+    const hard = setTimeout(() => setChecking(false), 12000); // the loading skeleton can never stay forever
+      gh<Repo[]>('user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member', {}, 1, 20000)
+        .then((r) => { setRepos(r); try { sessionStorage.setItem('zg_repos', JSON.stringify(r.map((x) => ({ name: x.name, full_name: x.full_name, owner: { login: x.owner.login }, default_branch: x.default_branch, private: x.private })))); } catch {} })
+        .catch((e) => { if (!(e instanceof GhError && e.status === 401)) setError(e.message); });
+    gh<{ login: string; avatar_url: string }>('user', {}, 1, 10000)
+      .then((u) => {
+        const av = u.avatar_url + (u.avatar_url.includes('?') ? '&' : '?') + 's=90';
+        setUser(u.login); setAvatar(av); setAuthErr('');
+        try { sessionStorage.setItem('zg_user', JSON.stringify({ login: u.login, avatar: av })); } catch {}
+        (window.requestIdleCallback || setTimeout)(prefetchZip);
+      })
+      .catch((e) => {
+        if (e instanceof GhError && e.status === 401) {
+          try { sessionStorage.removeItem('zg_repos'); sessionStorage.removeItem('zg_user'); } catch {}
+          setUser(null); setRepos([]);
+        } else if (!cached) setAuthErr(e instanceof GhError && e.status === 0 ? e.message : 'Could not reach GitHub. Please try again.');
+      })
+      .finally(() => { clearTimeout(hard); setChecking(false); });
   }, []);
 
   useEffect(() => {
@@ -162,22 +183,34 @@ export default function Uploader() {
     try {
       const map = new Map<string, Entry>(); const sk: Skipped[] = []; let total = 0;
       if (folder) {
+        const ok: [string, File][] = [];
         for (const f of items) {
           const p = cleanPath((f as any).webkitRelativePath || f.name);
           if (!p) { sk.push({ path: f.name, reason: 'Unsafe or .git path' }); continue; }
           if (f.size > LIMITS.maxFile) { sk.push({ path: p, reason: `Larger than ${limitLabel(LIMITS.maxFile)}` }); continue; }
-          if (map.size >= LIMITS.maxFiles || (total += f.size) > LIMITS.maxTotal) throw new Error('Folder is too large.');
-          map.set(p, { path: p, data: new Uint8Array(await f.arrayBuffer()) });
+          if (ok.length >= LIMITS.maxFiles || (total += f.size) > LIMITS.maxTotal) throw new Error('Folder is too large.');
+          ok.push([p, f]);
+        }
+        // Read many files at once instead of one by one, and show progress.
+        const STEP = 48;
+        for (let i = 0; i < ok.length; i += STEP) {
+          const part = ok.slice(i, i + STEP);
+          const bufs = await Promise.all(part.map(([, f]) => f.arrayBuffer()));
+          part.forEach(([p], j) => map.set(p, { path: p, data: new Uint8Array(bufs[j]) }));
+          if (ok.length > STEP) setBusy(`Reading folder… ${Math.min(i + STEP, ok.length)}/${ok.length}`);
         }
       } else {
         for (const f of items) {
           if (!/\.zip$/i.test(f.name)) throw new Error('Please choose .zip files only.');
           if (f.size > LIMITS.maxZip) throw new Error(`${f.name} is larger than ${limitLabel(LIMITS.maxZip)}.`);
-          const r = await readZip(new Uint8Array(await f.arrayBuffer()));
+          setBusy('Reading zip…');
+          const buf = new Uint8Array(await f.arrayBuffer());
+          setBusy('Unpacking…');
+          const r = await readZip(buf);
           r.entries.forEach((e) => map.set(e.path, e)); sk.push(...r.skipped);
         }
       }
-      const entries = [...map.values()].sort((a, b) => a.path.localeCompare(b.path));
+      const entries = [...map.values()].sort((a, b) => collator.compare(a.path, b.path));
       if (!entries.length) throw new Error('No usable files found.');
       const name = folder ? (((items[0] as any).webkitRelativePath || '').split('/')[0] || 'folder') : items.length > 1 ? `${items.length} zips merged` : items[0].name;
       setRaw(entries); setSkipped(sk); setZipName(name); setExFiles(new Set());
@@ -309,7 +342,7 @@ export default function Uploader() {
   const logout = useCallback(async () => {
     await fetch('/api/auth/logout', { method: 'POST' });
     setSettings(false); setUser(null); setRepos([]); tabRef.current = 0; setTab(0);
-    try { sessionStorage.removeItem('zg_repos'); } catch {} setRepo(null); setRaw([]); setResult(null);
+    try { sessionStorage.removeItem('zg_repos'); sessionStorage.removeItem('zg_user'); } catch {} setRepo(null); setRaw([]); setResult(null);
   }, []);
 
   const pct = prog.total ? Math.round((prog.done / prog.total) * 100) : 0;
@@ -336,7 +369,7 @@ export default function Uploader() {
             <span><FolderIcon /> Keeps nested folders and filenames</span>
             <span><ShieldIcon /> Your token stays on the server</span>
           </div>
-          {authErr && <div className="err" role="alert">{authErr}</div>}
+          {authErr && <div className="err" role="alert">{authErr} {!authErr.startsWith('Sign-in') && <button className="chip chipbtn" onClick={() => location.reload()}>Try again</button>}</div>}
           <GlassButton variant="filled" size="lg" onClick={() => (location.href = '/api/auth/login')}>
             <span className="btn"><GitHubIcon size={18} /> Sign in with GitHub</span>
           </GlassButton>
