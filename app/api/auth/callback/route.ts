@@ -31,7 +31,7 @@ export async function GET(req: Request) {
   } catch { return fail('token'); }
   if (!j.access_token) return fail('token');
   const res = NextResponse.redirect(`${base}/`);
-  res.cookies.set(COOKIE, seal(j.access_token), { ...cookieOpts, maxAge: 60 * 60 * 8 });
+  try { res.cookies.set(COOKIE, seal(j.access_token), { ...cookieOpts, maxAge: 60 * 60 * 8 }); } catch { return fail('config'); }
   res.cookies.delete(STATE);
   return res;
 }

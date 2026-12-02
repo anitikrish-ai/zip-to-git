@@ -33,3 +33,14 @@ GITHUB_TOKEN=ghp_xxx node tools/zip2git.mjs big.zip https://github.com/you/repo.
 
 ## Web uploader speed
 Text files are sent inline in tree requests, about 1000 files per request, instead of one request per file. Binary files and files over 4 MB still need one request each, because GitHub's inline content only takes text. For an upload with 45,000 text files and about 800 binary files, expect roughly an hour, mostly waiting on GitHub's hourly limit of 500 content-creating requests. Blobs already uploaded are reused if you retry in the same browser session.
+
+## Features
+- **Ignore patterns**: skip files by pattern (`*.log`, `dist/`, `.DS_Store`, `src/legacy/`). One-tap presets, remembered between visits.
+- **Drag and drop** zip files or whole folders onto the drop area.
+- **Wake lock + leave warning**: the screen stays on during an upload, and closing the tab mid-upload asks first.
+- **Time left** estimate while uploading, an **offline banner**, **Copy link** and **Upload another** after a commit.
+- **Crash safety**: error screens instead of blank pages, unexpected errors shown as messages, timeouts on every request, clear messages for missing OAuth settings or host body-size limits.
+- **Performance** (Settings): *Max smooth* mode, a live FPS meter, and the detected display refresh rate (60/90/120/144 Hz).
+
+## Smoothness notes
+Animations use only `transform` and `opacity`, long loops yield to the browser every 5 ms (a 120 Hz frame is about 8.3 ms), and zip unpacking runs in a worker. The frame rate is capped by the screen and browser: a 60 Hz display shows 60 fps at most. Turn on the FPS meter in Settings to see what your device reaches.

@@ -95,3 +95,20 @@ img { max-width: 100%; height: auto; }
 @media (min-width: 1100px) { main { max-width: 800px; gap: 18px; } .list { max-height: 44dvh; } .navwrap > * { max-width: 460px; } }
 @media (min-width: 1600px) { main { max-width: 880px; } html { font-size: 17px; } }
 @media (prefers-reduced-data: reduce) { .wall-img { animation: none; } }
+
+/* ---- New features ---- */
+.chip.on { background: #0a84ff; color: #fff; }
+.fps { position: fixed; top: calc(6px + env(safe-area-inset-top)); right: 8px; z-index: 3000; padding: 3px 9px; border-radius: 99px; background: rgba(0,0,0,.65); color: #fff; font: 600 11px ui-monospace, Menlo, monospace; pointer-events: none; contain: strict; width: 148px; height: 20px; text-align: center; line-height: 14px; }
+
+/* ---- Frame-rate tuning: everything that animates uses transform/opacity only, on its own layer ---- */
+.step, .toastwrap, .wall-img { backface-visibility: hidden; }
+.step { animation-duration: .3s; }
+.list, .readme, .diff { transform: translateZ(0); }
+button, [role=button], a { -webkit-user-select: none; user-select: none; }
+.list, .readme, .diff, .sheet { scroll-behavior: auto; }
+/* Max smooth: no decorative motion, shortest possible transitions */
+[data-perf="max"] .wall-img, [data-perf="max"] .step, [data-perf="max"] .toastwrap { animation: none; }
+[data-perf="max"] .skel::after { animation-duration: 2s; }
+[data-perf="max"] .drop, [data-perf="max"] .swatch, [data-perf="max"] .chipbtn, [data-perf="max"] .wall-dim { transition: none; }
+[data-perf="max"] .bar > i { transition-duration: .12s; }
+@media (update: slow) { .wall-img, .step, .toastwrap { animation: none; } }

@@ -7,6 +7,11 @@ import { GhError, createPR, createRepo, commitFiles, getBlob, gh, makePlan, onGh
 import { compact, lineDiff, type DiffLine } from '@/lib/diff';
 import { LIMITS, cleanPath, commonRoot, limitLabel, readZip, prefetchZip, type Entry, type Skipped } from '@/lib/zip';
 import { groupOf, groups, scan, topLangs, type Finding } from '@/lib/scan';
+import { IGNORE_PRESETS, compileIgnore } from '@/lib/ignore';
+import { filesFromDrop } from '@/lib/drop';
+
+const AUTH_MSG: Record<string, string> = { config: 'Sign-in is not set up on the server yet (GitHub OAuth keys or SESSION_SECRET are missing).', state: 'Sign-in expired. Please try again.', token: 'Sign-in failed while talking to GitHub. Please try again.' };
+const fmtEta = (s: number) => (s < 90 ? `${Math.max(1, Math.round(s))} s` : `${Math.round(s / 60)} min`);
 
 type Hist = { at: number; repo: string; branch: string; count: number; message: string; repoUrl: string; commitUrl: string; prUrl?: string; owner?: string; name?: string; commitSha?: string; parent?: string; undone?: boolean };
 type Preset = { repo: string; branch: string; message: string };
@@ -116,8 +121,27 @@ export default function Uploader() {
   const [gi, setGi] = useState('');
   const [lic, setLic] = useState('');
   const [confirmUndo, setConfirmUndo] = useState<number | null>(null);
+  const [ignore, setIgnore] = useState('');
+  const [offline, setOffline] = useState(false);
+  const uploading = useRef(false);
   useEffect(() => { onGhWait(setWaitMsg); onGhRate(setRate); return () => { onGhWait(null); onGhRate(null); }; }, []);
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 3800); return () => clearTimeout(t); }, [toast]);
+  useEffect(() => { try { setIgnore(localStorage.getItem('zg_ignore') || ''); } catch {} }, []);
+  useEffect(() => { const t = setTimeout(() => { try { localStorage.setItem('zg_ignore', ignore); } catch {} }, 300); return () => clearTimeout(t); }, [ignore]);
+  useEffect(() => {
+    const on = () => setOffline(false), off = () => setOffline(true);
+    setOffline(!navigator.onLine);
+    window.addEventListener('online', on); window.addEventListener('offline', off);
+    // Anything unexpected becomes a message instead of a silent freeze.
+    const fail = (m?: string) => { if (m) setToast({ msg: m, err: true }); if (!uploading.current) setBusy(''); };
+    const onErr = (e: ErrorEvent) => { if (!/ResizeObserver/.test(e.message || '')) fail('Something went wrong: ' + (e.message || 'unknown error')); };
+    const onRej = (e: PromiseRejectionEvent) => { const m = (e.reason && (e.reason.message || String(e.reason))) || 'unknown error'; e.preventDefault(); fail('Something went wrong: ' + m); };
+    window.addEventListener('error', onErr); window.addEventListener('unhandledrejection', onRej);
+    // Closing the tab mid-upload would lose it, so ask first.
+    const leave = (e: BeforeUnloadEvent) => { if (uploading.current) { e.preventDefault(); e.returnValue = ''; } };
+    window.addEventListener('beforeunload', leave);
+    return () => { window.removeEventListener('online', on); window.removeEventListener('offline', off); window.removeEventListener('error', onErr); window.removeEventListener('unhandledrejection', onRej); window.removeEventListener('beforeunload', leave); };
+  }, []);
   useEffect(() => {
     try { setHistory(JSON.parse(localStorage.getItem('zg_history') || '[]')); } catch {}
     try { setPresets(JSON.parse(localStorage.getItem('zg_presets') || '[]')); } catch {}
@@ -125,7 +149,7 @@ export default function Uploader() {
 
   useEffect(() => {
     const q = new URLSearchParams(location.search).get('error');
-    if (q) setAuthErr('Sign-in failed. Please try again.');
+    if (q) setAuthErr(AUTH_MSG[q] || 'Sign-in failed. Please try again.');
     try { const c = sessionStorage.getItem('zg_repos'); if (c) setRepos(JSON.parse(c)); } catch {}
     // Show the app instantly from the last known user, then confirm with GitHub in the background.
     let cached = false;
@@ -166,7 +190,10 @@ export default function Uploader() {
     [raw, strip, root],
   );
   const groupsList = useMemo(() => groups(stripped), [stripped]);
-  const files = useMemo(() => stripped.filter((f) => !off.has(groupOf(f.path)) && !exFiles.has(f.path)), [stripped, off, exFiles]);
+  const dIgnore = useDeferredValue(ignore);
+  const isIgnored = useMemo(() => compileIgnore(dIgnore), [dIgnore]);
+  const files = useMemo(() => stripped.filter((f) => !off.has(groupOf(f.path)) && !exFiles.has(f.path) && !(isIgnored && isIgnored(f.path))), [stripped, off, exFiles, isIgnored]);
+  const ignoredCount = useMemo(() => (isIgnored ? stripped.filter((f) => !off.has(groupOf(f.path)) && isIgnored(f.path)).length : 0), [stripped, off, isIgnored]);
   const langs = useMemo(() => topLangs(files), [files]);
   const readme = useMemo(() => {
     const f = files.find((x) => /^readme(\.md|\.markdown|\.txt)?$/i.test(x.path));
@@ -178,7 +205,7 @@ export default function Uploader() {
   const shown = useMemo(() => repos.filter((r) => (!ownerSel || r.owner.login === ownerSel) && r.full_name.toLowerCase().includes(dFilter.toLowerCase())).slice(0, 8), [repos, dFilter, ownerSel]);
 
   async function onFiles(list: FileList | File[] | null, folder = false) {
-    const items = Array.from(list || []); if (!items.length) return;
+    const items = Array.from(list || []); if (!items.length || busy) return;
     setError(''); setResult(null); setPlan(null); setRaw([]); setSkipped([]); setBusy(folder ? 'Reading folder…' : 'Reading zip…');
     try {
       const map = new Map<string, Entry>(); const sk: Skipped[] = []; let total = 0;
@@ -257,6 +284,9 @@ export default function Uploader() {
     const todo = [...plan.added, ...plan.changed];
     if (!todo.length) { setSheet(false); return setError('Nothing to commit: every file already matches the repository.'); }
     cancelRef.current = false; setError(''); setBusy(dry ? 'Dry run…' : 'Uploading…'); setProg({ done: 0, total: todo.length, label: '' });
+    uploading.current = !dry; const t0 = Date.now();
+    let lock: { release: () => Promise<void> } | null = null;
+    try { lock = (await (navigator as any).wakeLock?.request?.('screen')) || null; } catch {} // keeps phones awake during the upload
     try {
       if (dry) {
         const steps = Math.min(todo.length, 20);
@@ -282,7 +312,9 @@ export default function Uploader() {
         owner, repo: name, branch: head, baseBranch: from, files: todo, message: message.trim(),
         shouldCancel: () => cancelRef.current,
         onProgress: (done, total, label) => {
-          last = { done, total, label };
+          const el = (Date.now() - t0) / 1000;
+          const eta = done > 5 && el > 3 && done < total ? ` · about ${fmtEta((el / done) * (total - done))} left` : '';
+          last = { done, total, label: label + eta };
           if (!raf) raf = requestAnimationFrame(() => { raf = 0; setProg(last); });
         },
       });
@@ -293,7 +325,7 @@ export default function Uploader() {
       const h: Hist = { at: Date.now(), repo: `${owner}/${name}`, branch: head, count: todo.length, message: message.trim().slice(0, 120), ...res, ...(usePr ? {} : { owner, name, commitSha, parent }) };
       setHistory((x) => { const n = [h, ...x].slice(0, 30); try { localStorage.setItem('zg_history', JSON.stringify(n)); } catch {} return n; });
     } catch (e: any) { setError(e.message || 'Upload failed.'); notify(e.message || 'Upload failed.', true); setSheet(false); }
-    finally { setBusy(''); }
+    finally { uploading.current = false; try { lock?.release(); } catch {} setBusy(''); }
   }
 
   async function openDiff(f: Entry) {
@@ -301,6 +333,7 @@ export default function Uploader() {
     setDiffView({ path: f.path, lines: null, note: 'Loading…' });
     try {
       const b = await getBlob(repo.owner.login, repo.name, sha);
+      if (b.size > 200_000 || f.data.length > 200_000) return setDiffView({ path: f.path, lines: null, note: `Large file (${b.size} → ${f.data.length} bytes): no text diff.` });
       const old = Uint8Array.from(atob(b.content.replace(/\n/g, '')), (c) => c.charCodeAt(0));
       if (old.length > 200_000 || f.data.length > 200_000 || old.subarray(0, 1000).includes(0) || f.data.subarray(0, 1000).includes(0))
         return setDiffView({ path: f.path, lines: null, note: `Binary or large file (${old.length} → ${f.data.length} bytes): no text diff.` });
@@ -383,6 +416,7 @@ export default function Uploader() {
       <Wallpaper a={ap.a} img={ap.img} />
       <main>
         {header}
+        {offline && <div className="warn" role="status">You are offline. Uploads will resume working when the connection is back.</div>}
 
         <div key={tab} className={'step ' + (dir.current > 0 ? 'fwd' : 'back')}>
         {tab === 0 && (
@@ -395,9 +429,9 @@ export default function Uploader() {
                 onClick={() => fileRef.current?.click()}
                 onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileRef.current?.click(); } }}
                 onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
-                onDrop={(e) => { e.preventDefault(); setOver(false); onFiles(e.dataTransfer.files); }}>
+                onDrop={(e) => { e.preventDefault(); setOver(false); filesFromDrop(e.dataTransfer, LIMITS.maxFiles).then((d) => onFiles(d.files, d.folder)).catch((er) => notify(er.message || 'Could not read the dropped items.', true)); }}>
                 <UploadIcon size={30} />
-                <strong>{busy || (raw.length ? zipName : 'Choose or drop a .zip')}</strong>
+                <strong>{busy || (raw.length ? zipName : 'Choose or drop a .zip or folder')}</strong>
                 <p>{raw.length ? 'Tap to pick a different zip' : `Up to ${limitLabel(LIMITS.maxZip)}, files up to ${limitLabel(LIMITS.maxFile)} each`}</p>
               </div>
               <GlassButton variant="clear" onClick={() => dirRef.current?.click()} disabled={!!busy}><span className="btn"><FolderIcon /> Choose a folder instead</span></GlassButton>
@@ -419,6 +453,15 @@ export default function Uploader() {
                       {groupsList.length > 10 && <p>…and {groupsList.length - 10} smaller folders (always included).</p>}
                     </div>
                   )}
+                  <div className="stack" role="group" aria-label="Ignore patterns">
+                    <h3>Ignore patterns</h3>
+                    <GlassInput label="e.g. *.log, dist/, .DS_Store" value={ignore} onChange={(e) => setIgnore(e.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} />
+                    <div className="chips">{IGNORE_PRESETS.map((p) => {
+                      const on = ignore.split(/[\n,]+/).map((x) => x.trim()).includes(p);
+                      return <button key={p} className={'chip chipbtn' + (on ? ' on' : '')} aria-pressed={on} onClick={() => setIgnore((v) => { const parts = v.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean); return (on ? parts.filter((x) => x !== p) : [...parts, p]).join(', '); })}>{p}</button>;
+                    })}</div>
+                    {ignoredCount > 0 && <p>{ignoredCount} file{ignoredCount > 1 ? 's' : ''} ignored.</p>}
+                  </div>
                   <FileList files={files} />
                   {readme && <div className="stack"><h3>README preview</h3><pre className="readme" aria-label="README preview">{readme}</pre></div>}
                   <GlassButton variant="filled" size="lg" onClick={() => goTab(1)}>Next: choose repository</GlassButton>
@@ -510,6 +553,10 @@ export default function Uploader() {
                       {result.prUrl && <a href={result.prUrl} target="_blank" rel="noopener noreferrer">Open pull request</a>}
                       <a href={result.repoUrl} target="_blank" rel="noopener noreferrer">{result.repoUrl}</a>
                       <a href={result.commitUrl} target="_blank" rel="noopener noreferrer">View commit</a>
+                      <div className="chips">
+                        <button className="chip chipbtn" onClick={() => navigator.clipboard?.writeText(result.prUrl || result.repoUrl).then(() => notify('Link copied.'), () => notify('Could not copy.', true))}>Copy link</button>
+                        <button className="chip chipbtn" onClick={() => { setRaw([]); setSkipped([]); setPlan(null); setResult(null); setZipName(''); setExFiles(new Set()); setFindings([]); goTab(0); }}>Upload another</button>
+                      </div>
                     </>
                   )}
                 </div>

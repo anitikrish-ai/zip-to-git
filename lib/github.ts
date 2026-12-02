@@ -1,5 +1,6 @@
 import type { Entry } from './zip';
 import { sha1Hex } from './sha1';
+import { budget } from './yield';
 
 export class GhError extends Error {
   constructor(m: string, public status: number) { super(m); }
@@ -40,7 +41,8 @@ export async function gh<T = any>(path: string, init: RequestInit = {}, tries = 
       }
       if (r.status >= 500 && a < tries && (safeToRepeat || r.status === 503)) { clearTimeout(timer); await sleep(1000 * 2 ** a); continue; }
       let m = r.statusText;
-      try { m = (await r.json()).message || m; } catch {}
+      if (r.status === 413) m = 'This file is too large for the host to accept. Ask the host to raise the request limit, or lower NEXT_PUBLIC_MAX_FILE_MB.';
+      else try { m = (await r.json()).message || m; } catch {}
       throw new GhError(m, r.status);
     } catch (e) {
       if (e instanceof GhError) throw e;
@@ -65,10 +67,14 @@ async function computeSha(d: Uint8Array): Promise<string> {
   const x = await crypto.subtle.digest('SHA-1', b);
   return [...new Uint8Array(x)].map((v) => v.toString(16).padStart(2, '0')).join('');
 }
-function b64(d: Uint8Array) {
-  let s = '';
-  for (let i = 0; i < d.length; i += 0x8000) s += String.fromCharCode(...d.subarray(i, i + 0x8000));
-  return btoa(s);
+/** Base64 through the browser's native encoder. The old character-by-character loop could run out of memory on 100 MB files. */
+function b64(d: Uint8Array): Promise<string> {
+  return new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => { const x = r.result as string; res(x.slice(x.indexOf(',') + 1)); };
+    r.onerror = () => rej(r.error || new Error('Could not encode the file.'));
+    r.readAsDataURL(new Blob([d as BlobPart]));
+  });
 }
 
 export type Plan = { added: Entry[]; changed: Entry[]; same: number; truncated: boolean; oldSha?: Record<string, string> };
@@ -132,7 +138,7 @@ const dec = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /** Returns the file as text if it can be sent inline without changing its bytes, else null. */
 function inlineText(d: Uint8Array): string | null {
-  if (d.length > INLINE_MAX || d.subarray(0, 8000).includes(0)) return null;
+  if (d.length > INLINE_MAX || d.indexOf(0) !== -1) return null;
   try { return dec.decode(d); } catch { return null; }
 }
 
@@ -156,7 +162,9 @@ export async function commitFiles(o: {
   // Split: text files go inline in tree requests; binary or very large files need a blob each.
   const inline: { entry: any; size: number; label: string }[] = [];
   const blobFiles: Entry[] = [];
+  const pace = budget(5);
   for (const f of o.files) {
+    await pace();
     const text = inlineText(f.data);
     if (text === null) blobFiles.push(f);
     else inline.push({ entry: { path: f.path, mode: '100644', type: 'blob', content: text }, size: f.data.length, label: f.path });
@@ -169,22 +177,26 @@ export async function commitFiles(o: {
   const blobCacheSha = async (f: Entry) => {
     const key = `${o.owner}/${o.repo}:${await gitSha(f.data)}`;
     let sha = blobCache.get(key);
-    if (!sha) { sha = (await gh<any>(`${R}/git/blobs`, { method: 'POST', body: JSON.stringify({ content: b64(f.data), encoding: 'base64' }) })).sha as string; blobCache.set(key, sha); }
+    if (!sha) { sha = (await gh<any>(`${R}/git/blobs`, { method: 'POST', body: JSON.stringify({ content: await b64(f.data), encoding: 'base64' }) })).sha as string; blobCache.set(key, sha); }
     return sha;
   };
 
   // 1) Binary / large files: one blob each, several in parallel.
   const blobTask = async () => {
     const out: any[] = [];
-    let i = 0;
-    await Promise.all(Array.from({ length: Math.min(6, blobFiles.length) }, async () => {
-      while (i < blobFiles.length) {
-        cancelled();
-        const f = blobFiles[i++];
-        out.push({ path: f.path, mode: '100644', type: 'blob', sha: await blobCacheSha(f) });
-        o.onProgress(++done, total, f.path);
-      }
-    }));
+    const BIG = 8 * 1024 * 1024;
+    const lane = async (list: Entry[], n: number) => {
+      let i = 0;
+      await Promise.all(Array.from({ length: Math.min(n, list.length) }, async () => {
+        while (i < list.length) {
+          cancelled();
+          const f = list[i++];
+          out.push({ path: f.path, mode: '100644', type: 'blob', sha: await blobCacheSha(f) });
+          o.onProgress(++done, total, f.path);
+        }
+      }));
+    };
+    await Promise.all([lane(blobFiles.filter((f) => f.data.length <= BIG), 6), lane(blobFiles.filter((f) => f.data.length > BIG), 1)]);
     return out;
   };
 
@@ -196,7 +208,9 @@ export async function commitFiles(o: {
       const b = batch; batch = []; bytes = 0;
       t = await addTree(t, b);
     };
+    const pace2 = budget(5);
     for (const f of inline) {
+      await pace2();
       cancelled();
       batch.push(f.entry); bytes += f.size; done++;
       if (batch.length >= CHUNK_ENTRIES || bytes >= CHUNK_BYTES) { o.onProgress(done, total, f.label); await flush(); }

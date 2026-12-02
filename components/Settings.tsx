@@ -1,12 +1,12 @@
 'use client';
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { GlassButton, GlassSegmented, GlassSheet, GlassSlider, setGlassQuality, type GlassQuality } from '@zakisheriff/liquid-glass';
+import { GlassButton, GlassSegmented, GlassSheet, GlassSlider, GlassSwitch, setGlassQuality, type GlassQuality } from '@zakisheriff/liquid-glass';
 import { DEFAULT_WALLPAPER, WALLPAPERS } from '@/lib/wallpapers';
 import { UploadIcon } from './icons';
 
-export type Appearance = { wall: string; dim: number; theme: number; quality: number }; // theme: 0 auto, 1 light, 2 dark
+export type Appearance = { wall: string; dim: number; theme: number; quality: number; perf: number; fps: number }; // perf: 0 balanced, 1 max smooth; fps: show meter // theme: 0 auto, 1 light, 2 dark
 const KEY = 'zg_appearance', IMG = 'zg_wallpaper_img';
-const DEFAULTS: Appearance = { wall: DEFAULT_WALLPAPER, dim: 0, theme: 0, quality: 0 };
+const DEFAULTS: Appearance = { wall: DEFAULT_WALLPAPER, dim: 0, theme: 0, quality: 0, perf: 0, fps: 0 };
 
 export function useAppearance() {
   const [a, setA] = useState<Appearance>(DEFAULTS);
@@ -22,7 +22,11 @@ export function useAppearance() {
     const r = document.documentElement;
     if (a.theme === 0) r.removeAttribute('data-theme'); else r.setAttribute('data-theme', a.theme === 1 ? 'light' : 'dark');
   }, [a.theme]);
-  useEffect(() => { setGlassQuality((['auto', 'high', 'low'] as GlassQuality[])[a.quality] ?? 'auto'); }, [a.quality]);
+  useEffect(() => { // Max smooth always uses the lightest glass; otherwise the library adapts to the device
+    setGlassQuality(a.perf === 1 ? 'low' : (['auto', 'high', 'low'] as GlassQuality[])[a.quality] ?? 'auto');
+    const r = document.documentElement;
+    if (a.perf === 1) r.setAttribute('data-perf', 'max'); else r.removeAttribute('data-perf');
+  }, [a.quality, a.perf]);
   useEffect(() => {
     const t = setTimeout(() => { try { localStorage.setItem(KEY, JSON.stringify(a)); } catch {} }, 250);
     return () => clearTimeout(t);
@@ -36,6 +40,36 @@ export function useAppearance() {
     };
     return { a, set, img, saveImg, warn, reset: () => { setA(DEFAULTS); saveImg(null); } };
   }, [a, img, warn]);
+}
+
+/** Live frames-per-second pill. Writes straight to the DOM, so the meter itself never causes a React render. */
+export function FpsMeter() {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    let raf = 0, n = 0, worst = 0, t0 = performance.now(), last = t0;
+    const loop = (t: number) => {
+      n++; worst = Math.max(worst, t - last); last = t;
+      if (t - t0 >= 500) { if (ref.current) ref.current.textContent = `${Math.round((n * 1000) / (t - t0))} fps · worst ${Math.round(worst)} ms`; n = 0; worst = 0; t0 = t; }
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+  return <div ref={ref} className="fps" aria-hidden="true">… fps</div>;
+}
+/** Measures the screen's real refresh rate (60, 90, 120, 144 Hz…). */
+function measureHz(): Promise<number> {
+  return new Promise((res) => {
+    const gaps: number[] = []; let last = 0, i = 0;
+    const step = (t: number) => {
+      if (last) gaps.push(t - last); last = t;
+      if (++i < 45) return requestAnimationFrame(step);
+      gaps.sort((x, y) => x - y);
+      const hz = 1000 / gaps[Math.floor(gaps.length / 2)];
+      res([60, 75, 90, 120, 144, 165, 240].reduce((p, c) => (Math.abs(c - hz) < Math.abs(p - hz) ? c : p)));
+    };
+    requestAnimationFrame(step);
+  });
 }
 
 const autoId = () => { const h = new Date().getHours(); return h < 6 || h >= 21 ? 'graphite' : h < 11 ? 'sky' : h < 17 ? 'ocean' : 'dune'; };
@@ -59,10 +93,13 @@ export const Wallpaper = memo(function Wallpaper({ a, img }: { a: Appearance; im
     return () => { dead = true; clearTimeout(t); };
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
-    <div className="wall" aria-hidden="true">
-      {layers.map((l) => <div key={l.key} className="wall-img" style={l.style} />)}
-      <div className="wall-dim" style={{ opacity: a.dim / 100 }} />
-    </div>
+    <>
+      <div className="wall" aria-hidden="true">
+        {layers.map((l) => <div key={l.key} className="wall-img" style={l.style} />)}
+        <div className="wall-dim" style={{ opacity: a.dim / 100 }} />
+      </div>
+      {a.fps ? <FpsMeter /> : null}
+    </>
   );
 });
 
@@ -85,6 +122,8 @@ export const SettingsSheet = memo(function SettingsSheet(p: {
 }) {
   const { a, set, img, saveImg, warn, reset } = p.ap;
   const [err, setErr] = useState('');
+  const [hz, setHz] = useState(0);
+  useEffect(() => { if (p.open && !hz) measureHz().then(setHz); }, [p.open, hz]);
   const file = useRef<HTMLInputElement>(null);
   async function pick(f?: File) {
     if (!f) return; setErr('');
@@ -104,6 +143,12 @@ export const SettingsSheet = memo(function SettingsSheet(p: {
           <h3>Glass effects</h3>
           <GlassSegmented options={['Auto', 'High', 'Low']} value={a.quality} onChange={(quality) => set({ quality })} aria-label="Glass quality" />
           <p>Auto adapts to your device. Low keeps blur and edges but only refracts while pressed, which is smoother on older phones.</p>
+        </section>
+        <section className="stack" aria-label="Performance">
+          <h3>Performance</h3>
+          <GlassSegmented options={['Balanced', 'Max smooth']} value={a.perf} onChange={(perf) => set({ perf })} aria-label="Performance mode" />
+          <p>Max smooth uses the lightest glass and drops decorative animation so scrolling and taps stay as fluid as your screen allows{hz ? `. Your display runs at about ${hz} Hz` : ''}.</p>
+          <div className="row"><span>Show FPS meter</span><GlassSwitch checked={!!a.fps} onChange={(on) => set({ fps: on ? 1 : 0 })} aria-label="Show FPS meter" /></div>
         </section>
         <section className="stack" aria-label="Wallpaper">
           <h3>Wallpaper</h3>

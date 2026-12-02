@@ -1,4 +1,5 @@
 import type { Entry } from './zip';
+import { tick } from './yield';
 
 export type Finding = { path: string; reason: string };
 const SAFE = /(^|\/)\.env\.(example|sample|template|dist)$/i;
@@ -24,7 +25,7 @@ export async function scan(files: Entry[]): Promise<Finding[]> {
   let t0 = performance.now();
   for (let i = 0; i < files.length && out.length < 100; i++) {
     const f = files[i];
-    if (performance.now() - t0 > 12) { await new Promise((r) => setTimeout(r)); t0 = performance.now(); } // keep the UI responsive
+    if (performance.now() - t0 > 5) { await tick(); t0 = performance.now(); } // 5 ms slices: fits inside a 120 Hz frame
     if (SAFE.test(f.path)) continue;
     const n = NAMES.find(([re]) => re.test(f.path));
     if (n) { out.push({ path: f.path, reason: n[1] }); continue; }

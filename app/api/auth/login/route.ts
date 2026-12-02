@@ -5,7 +5,7 @@ export const dynamic = 'force-dynamic';
 
 export function GET(req: Request) {
   const id = process.env.GITHUB_CLIENT_ID;
-  if (!id) return NextResponse.json({ error: 'OAuth is not configured on the server.' }, { status: 500 });
+  if (!id) return NextResponse.redirect(`${process.env.APP_URL || new URL(req.url).origin}/?error=config`);
   const state = crypto.randomBytes(16).toString('hex');
   const base = process.env.APP_URL || new URL(req.url).origin;
   const u = new URL('https://github.com/login/oauth/authorize');
