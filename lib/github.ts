@@ -2,9 +2,10 @@ import type { Entry } from './zip';
 import { sha1Hex } from './sha1';
 import { budget } from './yield';
 
-export class GhError extends Error {
-  constructor(m: string, public status: number) { super(m); }
-}
+import { GhError } from './errors';
+import { lfsPointer } from './lfs';
+import { isLfs } from './zip';
+export { GhError };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let waitCb: ((m: string) => void) | null = null, rateCb: ((n: number) => void) | null = null;
 export const onGhWait = (f: ((m: string) => void) | null) => { waitCb = f; };
@@ -77,7 +78,7 @@ function b64(d: Uint8Array): Promise<string> {
   });
 }
 
-export type Plan = { added: Entry[]; changed: Entry[]; same: number; truncated: boolean; oldSha?: Record<string, string> };
+export type Plan = { added: Entry[]; changed: Entry[]; same: number; truncated: boolean; oldSha?: Record<string, string>; attrSha?: string };
 
 /** Compares files against the tree of `source` branch so overwrites are shown before committing. */
 export async function makePlan(owner: string, repo: string, source: string, files: Entry[]): Promise<Plan> {
@@ -93,12 +94,12 @@ export async function makePlan(owner: string, repo: string, source: string, file
   }
   const map = new Map<string, string>();
   for (const t of tree.tree) if (t.type === 'blob') map.set(t.path, t.sha);
-  const p: Plan = { added: [], changed: [], same: 0, truncated: !!tree.truncated, oldSha: {} };
+  const p: Plan = { added: [], changed: [], same: 0, truncated: !!tree.truncated, oldSha: {}, attrSha: map.get('.gitattributes') };
   const existing = files.filter((f) => map.has(f.path));
   const shas = new Map<string, string>();
   for (let i = 0; i < existing.length; i += 64) {
     const batch = existing.slice(i, i + 64);
-    const out = await Promise.all(batch.map((f) => gitSha(f.data)));
+    const out = await Promise.all(batch.map(async (f) => gitSha(isLfs(f.data.length) ? await lfsPointer(f.data) : f.data)));
     batch.forEach((f, j) => shas.set(f.path, out[j]));
   }
   for (const f of files) {
@@ -177,7 +178,8 @@ export async function commitFiles(o: {
   const blobCacheSha = async (f: Entry) => {
     const key = `${o.owner}/${o.repo}:${await gitSha(f.data)}`;
     let sha = blobCache.get(key);
-    if (!sha) { sha = (await gh<any>(`${R}/git/blobs`, { method: 'POST', body: JSON.stringify({ content: await b64(f.data), encoding: 'base64' }) })).sha as string; blobCache.set(key, sha); }
+    if (!sha) { const ms = Math.min(45 * 60000, 120000 + Math.ceil(f.data.length / 40000) * 1000); // assume at least ~40 KB/s
+      sha = (await gh<any>(`${R}/git/blobs`, { method: 'POST', body: JSON.stringify({ content: await b64(f.data), encoding: 'base64' }) }, 3, ms)).sha as string; blobCache.set(key, sha); }
     return sha;
   };
 

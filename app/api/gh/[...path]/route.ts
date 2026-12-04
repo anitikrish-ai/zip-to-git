@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getToken, sameOrigin } from '@/lib/session';
 export const dynamic = 'force-dynamic';
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 // The token never leaves the server. Only these GitHub endpoints are reachable.
 const S = '[A-Za-z0-9_.-]+';
@@ -38,7 +38,7 @@ async function handle(req: Request, { params }: { params: Promise<{ path: string
   try {
     r = await fetch(`https://api.github.com/${path}${q}`, {
     cache: 'no-store',
-    signal: AbortSignal.timeout(55000), // never leave the browser waiting on a hung upstream request
+    signal: AbortSignal.timeout(280000), // large blobs need time, but a hung upstream request still ends
     method: req.method,
     headers: {
       Authorization: `Bearer ${token}`,

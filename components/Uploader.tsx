@@ -5,7 +5,9 @@ import { SettingsSheet, Wallpaper, useAppearance } from './Settings';
 import { CheckIcon, ChevronIcon, CommitIcon, FolderIcon, GearIcon, GitHubIcon, ShieldIcon, UploadIcon } from './icons';
 import { GhError, createPR, createRepo, commitFiles, getBlob, gh, makePlan, onGhRate, onGhWait, undoCommit, type Plan } from '@/lib/github';
 import { compact, lineDiff, type DiffLine } from '@/lib/diff';
-import { LIMITS, cleanPath, commonRoot, limitLabel, readZip, prefetchZip, type Entry, type Skipped } from '@/lib/zip';
+import { LIMITS, cleanPath, commonRoot, isLfs, limitLabel, readZip, prefetchZip, sizeVerdict, skipReason, type Entry, type Skipped } from '@/lib/zip';
+import { lfsPointer, mergeAttributes } from '@/lib/lfs';
+import { uploadLfs } from '@/lib/lfs-upload';
 import { groupOf, groups, scan, topLangs, type Finding } from '@/lib/scan';
 import { IGNORE_PRESETS, compileIgnore } from '@/lib/ignore';
 import { filesFromDrop } from '@/lib/drop';
@@ -214,7 +216,7 @@ export default function Uploader() {
         for (const f of items) {
           const p = cleanPath((f as any).webkitRelativePath || f.name);
           if (!p) { sk.push({ path: f.name, reason: 'Unsafe or .git path' }); continue; }
-          if (f.size > LIMITS.maxFile) { sk.push({ path: p, reason: `Larger than ${limitLabel(LIMITS.maxFile)}` }); continue; }
+          if (sizeVerdict(f.size) === 'skip') { sk.push({ path: p, reason: skipReason(f.size) }); continue; }
           if (ok.length >= LIMITS.maxFiles || (total += f.size) > LIMITS.maxTotal) throw new Error('Folder is too large.');
           ok.push([p, f]);
         }
@@ -308,8 +310,30 @@ export default function Uploader() {
       const from = usePr && branchExists ? branch : base;
       const head = usePr ? `zip2gh/${Date.now().toString(36)}` : branch;
       let raf = 0, last = { done: 0, total: 0, label: '' };
+      let files = todo;
+      const bigs = todo.filter((f) => isLfs(f.data.length));
+      if (bigs.length) { // files over 100 MB: bytes go to Git LFS first, the commit then holds small pointer files
+        const l0 = Date.now();
+        await uploadLfs({
+          owner, repo: name, files: bigs, shouldCancel: () => cancelRef.current,
+          onProgress: (sent, tot, label) => {
+            const el = (Date.now() - l0) / 1000;
+            const eta = sent > 0 && el > 4 && sent < tot ? ` · about ${fmtEta((el / sent) * (tot - sent))} left` : '';
+            last = { done: Math.round((sent / tot) * 100), total: 100, label: `Git LFS · ${label} · ${mb(sent)} of ${mb(tot)}${eta}` };
+            if (!raf) raf = requestAnimationFrame(() => { raf = 0; setProg(last); });
+          },
+        });
+        const ptrs = await Promise.all(bigs.map(async (f) => ({ path: f.path, data: await lfsPointer(f.data) })));
+        const bigSet = new Set(bigs.map((f) => f.path));
+        let attr = '';
+        const inZip = todo.find((f) => f.path === '.gitattributes');
+        if (inZip) attr = new TextDecoder().decode(inZip.data);
+        else if (plan.attrSha) { try { const b = await gh<any>(`repos/${owner}/${name}/git/blobs/${plan.attrSha}`); attr = new TextDecoder().decode(Uint8Array.from(atob(b.content.replace(/\n/g, '')), (c) => c.charCodeAt(0))); } catch {} }
+        files = [...todo.filter((f) => !bigSet.has(f.path) && f.path !== '.gitattributes'), ...ptrs, { path: '.gitattributes', data: new TextEncoder().encode(mergeAttributes(attr, bigs.map((f) => f.path))) }];
+        setProg({ done: 0, total: files.length, label: 'Creating commit…' });
+      }
       const { commitUrl, commitSha, parent } = await commitFiles({
-        owner, repo: name, branch: head, baseBranch: from, files: todo, message: message.trim(),
+        owner, repo: name, branch: head, baseBranch: from, files, message: message.trim(),
         shouldCancel: () => cancelRef.current,
         onProgress: (done, total, label) => {
           const el = (Date.now() - t0) / 1000;
@@ -432,7 +456,7 @@ export default function Uploader() {
                 onDrop={(e) => { e.preventDefault(); setOver(false); filesFromDrop(e.dataTransfer, LIMITS.maxFiles).then((d) => onFiles(d.files, d.folder)).catch((er) => notify(er.message || 'Could not read the dropped items.', true)); }}>
                 <UploadIcon size={30} />
                 <strong>{busy || (raw.length ? zipName : 'Choose or drop a .zip or folder')}</strong>
-                <p>{raw.length ? 'Tap to pick a different zip' : `Up to ${limitLabel(LIMITS.maxZip)}, files up to ${limitLabel(LIMITS.maxFile)} each`}</p>
+                <p>{raw.length ? 'Tap to pick a different zip' : `Up to ${limitLabel(LIMITS.maxZip)} · single files up to ${limitLabel(LIMITS.maxLfs)} (over 100 MB use Git LFS)`}</p>
               </div>
               <GlassButton variant="clear" onClick={() => dirRef.current?.click()} disabled={!!busy}><span className="btn"><FolderIcon /> Choose a folder instead</span></GlassButton>
               {error && tab === 0 && <div className="err" role="alert">{error}</div>}
@@ -577,6 +601,7 @@ export default function Uploader() {
               <p>{mode === 0 ? `New repo “${newName}”` : repo?.full_name} · branch {branch}</p>
               <div className="chips"><span className="chip">{plan.added.length} new</span><span className="chip">{plan.changed.length} overwritten</span><span className="chip">{plan.same} unchanged</span></div>
               {plan.truncated && <p className="err">The repository is very large; overwrite detection may be incomplete.</p>}
+              {(() => { const big = [...plan.added, ...plan.changed].filter((f) => isLfs(f.data.length)); return big.length > 0 && <p role="note"><strong>{big.length} file{big.length > 1 ? 's' : ''} over 100 MB</strong> ({big.slice(0, 2).map((f) => `${f.path}, ${mb(f.data.length)}`).join('; ')}{big.length > 2 ? '…' : ''}) will be stored with Git LFS, because GitHub rejects normal files that large. Your GitHub plan limits LFS storage and bandwidth. Keep this tab open until it finishes.</p>; })()}
               <PlanList plan={plan} onOpen={openDiff} />
               {plan.changed.length > 0 && <p>Tap an overwritten file (~) to see what changes.</p>}
               {diffView && (

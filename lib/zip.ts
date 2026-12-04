@@ -8,13 +8,23 @@ const mb = (v: string | undefined, def: number) => {
   return Number.isFinite(n) && n > 0 ? n * MB : def * MB;
 };
 export const LIMITS = {
-  maxZip: mb(process.env.NEXT_PUBLIC_MAX_ZIP_MB, 1024),   // compressed upload: 1 GB
-  maxTotal: mb(process.env.NEXT_PUBLIC_MAX_TOTAL_MB, 1024), // total extracted: 1 GB
+  maxZip: mb(process.env.NEXT_PUBLIC_MAX_ZIP_MB, 2000),   // compressed upload: about 2 GB
+  maxTotal: mb(process.env.NEXT_PUBLIC_MAX_TOTAL_MB, 2000), // total extracted: about 2 GB
+  maxLfs: mb(process.env.NEXT_PUBLIC_MAX_LFS_MB, 2000),     // largest single file, stored with Git LFS (GitHub's LFS cap is 2 GB)
   maxFiles: 100000,
   // GitHub rejects single blobs over 100 MB. Some hosts (e.g. Vercel) cap request bodies at
   // ~4.5 MB, so lower NEXT_PUBLIC_MAX_FILE_MB if your host has a smaller body limit.
   maxFile: mb(process.env.NEXT_PUBLIC_MAX_FILE_MB, 100),
 };
+/** GitHub rejects normal blobs above 100 MB; anything bigger has to go through Git LFS. */
+export const GH_BLOB_MAX = 100 * MB;
+export const isLfs = (size: number) => size > GH_BLOB_MAX;
+/** 'ok' = normal file, 'lfs' = upload with Git LFS, 'skip' = over the limits. */
+export function sizeVerdict(n: number): 'ok' | 'lfs' | 'skip' {
+  if (n <= GH_BLOB_MAX) return n <= LIMITS.maxFile ? 'ok' : 'skip';
+  return n <= LIMITS.maxLfs ? 'lfs' : 'skip';
+}
+export const skipReason = (n: number) => `Larger than ${limitLabel(n > GH_BLOB_MAX ? LIMITS.maxLfs : LIMITS.maxFile)}`;
 export type Entry = { path: string; data: Uint8Array };
 export type Skipped = { path: string; reason: string };
 type Result = { entries: Entry[]; skipped: Skipped[] };

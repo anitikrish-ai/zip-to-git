@@ -20,7 +20,7 @@ module.exports = {
           "style-src 'self' 'unsafe-inline'",           // React inline styles, liquid-glass
           "img-src 'self' data: https://avatars.githubusercontent.com",
           "font-src 'self' data:",
-          "connect-src 'self'",
+          "connect-src 'self' https://github-cloud.s3.amazonaws.com https://*.githubusercontent.com", // direct Git LFS uploads; if blocked, the app relays through its own server
           "worker-src 'self' blob:",                    // fflate unpacks zips in blob: workers
           "child-src 'self' blob:",                     // same, for older Safari
           "object-src 'none'",

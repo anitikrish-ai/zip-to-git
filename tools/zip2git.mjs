@@ -21,6 +21,8 @@ import { unzipSync } from 'fflate';
 
 const MAX_FILE = 100 * 1024 * 1024; // GitHub rejects single files over 100 MB
 const WARN_FILE = 50 * 1024 * 1024; // GitHub warns above 50 MB
+const LFS_MAX = 2000 * 1024 * 1024; // files between 100 MB and 2 GB go through Git LFS (needs the git-lfs program)
+const lfsAvailable = () => spawnSync('git', ['lfs', 'version'], { encoding: 'utf8' }).status === 0;
 
 function usage(code = 1) {
   console.log('Usage: node tools/zip2git.mjs <file.zip> <repo-url> [--branch main] [--message "text"]');
@@ -87,6 +89,7 @@ function main() {
   log(`Reading ${basename(zipPath)} (${(size / 1048576).toFixed(1)} MB)…`);
 
   // 1. Extract in memory, applying path and size rules.
+  const HAS_LFS = lfsAvailable();
   const skipped = [];
   const raw = unzipSync(new Uint8Array(readFileSync(zipPath)), {
     filter: (f) => {
@@ -94,7 +97,7 @@ function main() {
       if (/(^|\/)(__MACOSX\/|\.DS_Store$)/.test(f.name)) return false;
       const p = cleanPath(f.name);
       if (!p) throw new Error(`Unsafe path in zip: "${f.name}". Upload rejected.`);
-      if (f.originalSize > MAX_FILE) { skipped.push({ path: p, reason: 'over 100 MB' }); return false; }
+      if (f.originalSize > (HAS_LFS ? LFS_MAX : MAX_FILE)) { skipped.push({ path: p, reason: HAS_LFS ? 'over 2 GB' : 'over 100 MB (install git-lfs to upload files this large)' }); return false; }
       return true;
     },
   });
@@ -103,14 +106,16 @@ function main() {
   for (const [name, data] of Object.entries(raw)) {
     const p = cleanPath(name);
     if (!p || seen.has(p)) continue;
-    if (data.length > MAX_FILE) { skipped.push({ path: p, reason: 'over 100 MB' }); continue; }
+    if (data.length > (HAS_LFS ? LFS_MAX : MAX_FILE)) { skipped.push({ path: p, reason: HAS_LFS ? 'over 2 GB' : 'over 100 MB (install git-lfs to upload files this large)' }); continue; }
     seen.add(p);
     files.push({ path: p, data });
   }
   if (!files.length) throw new Error('No usable files found in the zip.');
   files.sort((a, b) => a.path.localeCompare(b.path));
   const big = files.filter((f) => f.data.length > WARN_FILE);
-  log(`Extracted ${files.length} files.` + (skipped.length ? ` Skipped ${skipped.length} (over 100 MB).` : ''));
+  log(`Extracted ${files.length} files.` + (skipped.length ? ` Skipped ${skipped.length}: ${skipped.slice(0, 3).map((s) => s.path + ' (' + s.reason + ')').join(', ')}` : ''));
+  const lfsFiles = files.filter((f) => f.data.length > MAX_FILE);
+  if (lfsFiles.length) log(`${lfsFiles.length} file(s) over 100 MB will be stored with Git LFS.`);
   for (const f of big) log(`  warning: ${f.path} is ${(f.data.length / 1048576).toFixed(0)} MB (GitHub warns above 50 MB)`);
 
   // 2. Clone the target branch shallowly (or start an empty branch for a new repo).
@@ -137,6 +142,11 @@ function main() {
       const dest = join(work, f.path);
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, f.data);
+    }
+    if (lfsFiles.length) {
+      // The official git-lfs client does the work: it writes pointer files and uploads the real bytes on push.
+      git(work, ['lfs', 'install', '--local']);
+      for (const f of lfsFiles) git(work, ['lfs', 'track', '--filename', f.path]);
     }
     git(work, ['add', '-A']);
     if (git(work, ['diff', '--cached', '--quiet'], { allowFail: true }).ok) {

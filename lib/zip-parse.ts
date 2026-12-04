@@ -1,5 +1,5 @@
 import { unzip, unzipSync, type UnzipFileFilter } from 'fflate';
-import { LIMITS, cleanPath, limitLabel, type Entry, type Skipped } from './zip';
+import { LIMITS, cleanPath, sizeVerdict, skipReason, type Entry, type Skipped } from './zip';
 
 const collator = new Intl.Collator();
 
@@ -32,7 +32,7 @@ export async function parseZip(buf: Uint8Array): Promise<{ entries: Entry[]; ski
     if (/(^|\/)(__MACOSX\/|\.DS_Store$)/.test(f.name)) return false;
     const p = cleanPath(f.name);
     if (!p) { unsafe = unsafe || f.name; return false; }
-    if (f.originalSize > LIMITS.maxFile) { skipped.push({ path: p, reason: `Larger than ${limitLabel(LIMITS.maxFile)}` }); return false; }
+    if (sizeVerdict(f.originalSize) === 'skip') { skipped.push({ path: p, reason: skipReason(f.originalSize) }); return false; }
     if (++count > LIMITS.maxFiles) throw new Error(`Too many files (limit ${LIMITS.maxFiles}).`);
     total += f.originalSize;
     if (total > LIMITS.maxTotal) throw new Error('Archive expands beyond the size limit.');
@@ -55,7 +55,7 @@ export async function parseZip(buf: Uint8Array): Promise<{ entries: Entry[]; ski
   let actual = 0;
   for (const [name, data] of Object.entries(out)) {
     const path = clean.get(name)!;
-    if (data.length > LIMITS.maxFile) { skipped.push({ path, reason: `Larger than ${limitLabel(LIMITS.maxFile)}` }); continue; }
+    if (sizeVerdict(data.length) === 'skip') { skipped.push({ path, reason: skipReason(data.length) }); continue; }
     // Header sizes come from the archive itself and can be forged; enforce the total on real bytes.
     actual += data.length;
     if (actual > LIMITS.maxTotal) throw new Error('Archive expands beyond the size limit.');

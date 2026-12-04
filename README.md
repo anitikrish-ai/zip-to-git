@@ -44,3 +44,11 @@ Text files are sent inline in tree requests, about 1000 files per request, inste
 
 ## Smoothness notes
 Animations use only `transform` and `opacity`, long loops yield to the browser every 5 ms (a 120 Hz frame is about 8.3 ms), and zip unpacking runs in a worker. The frame rate is capped by the screen and browser: a 60 Hz display shows 60 fps at most. Turn on the FPS meter in Settings to see what your device reaches.
+
+## Very large files (100 MB to 2 GB)
+GitHub rejects normal files over 100 MB, so bigger files are stored with **Git LFS**:
+- **Web app:** files over 100 MB are detected automatically. The real bytes go to Git LFS (straight from the browser when allowed, otherwise relayed through the app's server and streamed, never held in memory), and the commit contains a small pointer file plus a `.gitattributes` entry. The review screen lists these files first. Progress shows MB sent and time left, and the screen stays awake.
+- **Command line:** install [git-lfs](https://git-lfs.com) and run `tools/zip2git.mjs` as usual. Files over 100 MB are tracked and uploaded by the official LFS client.
+- **Limits:** about 2 GB per file and per zip (`NEXT_PUBLIC_MAX_LFS_MB`, `NEXT_PUBLIC_MAX_ZIP_MB`, `NEXT_PUBLIC_MAX_TOTAL_MB`). LFS storage and bandwidth are limited by your GitHub plan.
+- **Hosting note:** serverless hosts such as Vercel cap request bodies at about 4.5 MB, so the relay cannot carry big files there. Direct browser upload still can; if the browser blocks it, use the CLI or self-host (Node server, Docker, VPS).
+- **Memory:** the browser holds the zip and its contents in RAM. Use a desktop browser for 1 GB+ files; phones will usually run out of memory first.
